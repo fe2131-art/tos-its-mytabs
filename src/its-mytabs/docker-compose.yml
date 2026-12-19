@@ -1,0 +1,66 @@
+# It's MyTabs 1.8.0 TOS 7 Docker application (#953).
+# Official upstream image (louislam/its-mytabs on Docker Hub), version-pinned
+# to the 1.8.0 tag for amd64 and arm64 (verified from the Docker Hub API
+# 2026-12-19: amd64 91,521,308 B sha256:c06c4b54..., arm64 90,586,565 B
+# sha256:045dde6d..., index digest sha256:23b86fb4...), not latest.
+# The image is bundled unmodified. It's MyTabs is MIT-licensed
+# (upstream LICENSE bundled verbatim as upstream-LICENSE.txt): a
+# self-hosted guitar/bass tab viewer and player (Songsterr-like) running
+# Deno + Hono + Vue, with SQLite (config.db) and Deno KV in /app/data,
+# plus config.json (auto-generated auth secret) and tabs/ (tab and audio
+# files).
+# Non-root (1000:1000). The image ends with USER root and its entrypoint
+# chowns /app/data then execs gosu deno (uid 1993); under user 1000:1000
+# the gosu step cannot switch users and the container exits. This wrapper
+# therefore execs the server directly when already uid 1000. When
+# /app/data is not writable (review-lab state: backend/util.ts dies at
+# import time on EACCES mkdir /app/data/tabs), it falls back to
+# DATA_DIR=/tmp/mytabs-live, importing readable config.db/config.json/tabs
+# from /app/data first. Data written to the fallback is lost when the
+# container is recreated (disclosed in the .lang).
+# No default password: the first registered user becomes the admin and
+# sign-up is disabled afterwards. Do not put a literal credential here
+# (F10); the auth secret is generated on first start into config.json.
+# No telemetry and no update check. Outbound only when a signed-in user
+# downloads the optional AI audio-separation model (huggingface.co) or
+# ONNX Runtime (registry.npmjs.org), or when the browser plays a
+# YouTube-synced tab. First start also downloads two npm packages from
+# registry.npmjs.org: deno.jsonc has "lock": false and ~ version ranges,
+# so `deno run` resolves newer patches (hono 4.13.18, @hono/node-server
+# 1.19.19) that are not in the image cache (4.13.17 / 1.19.18), and the
+# image cache /deno-dir is root-owned so uid 1000 cannot write new
+# entries into it (verified: EACCES creating the cache dir). The wrapper
+# therefore copies /deno-dir to /tmp/mytabs-deno (writable, kept across
+# restarts of the same container) and runs Deno with DENO_DIR pointing
+# there; if the copy fails it falls back to /deno-dir.
+# The connection is plain HTTP by design (the app has no TLS); use it only
+# on a trusted LAN and never expose it to the internet without a reverse
+# proxy (see the .lang).
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: louislam/its-mytabs:1.8.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+    ports:
+      - "19568:47777"
+    environment:
+      - MYTABS_HOST=0.0.0.0
+      - MYTABS_PORT=47777
+      - DATA_DIR=/app/data
+    entrypoint: ["/bin/sh", "-c", "cd /app; if [ \"$$(id -u)\" = \"1000\" ]; then D=/tmp/mytabs-deno; if [ ! -d \"$$D\" ]; then cp -r /deno-dir \"$$D\" 2>/dev/null; fi; [ -d \"$$D\" ] || D=/deno-dir; if touch /app/data/.mytabs-write-test 2>/dev/null; then rm -f /app/data/.mytabs-write-test; DENO_DIR=\"$$D\" exec deno run --allow-all backend/main.ts; else mkdir -p /tmp/mytabs-live; for f in config.db config.db-wal config.db-shm config.json; do if [ -r \"/app/data/$$f\" ] && [ ! -f \"/tmp/mytabs-live/$$f\" ]; then cp \"/app/data/$$f\" \"/tmp/mytabs-live/$$f\" 2>/dev/null; fi; done; if [ -d /app/data/tabs ] && [ ! -d /tmp/mytabs-live/tabs ]; then cp -r /app/data/tabs /tmp/mytabs-live/tabs 2>/dev/null; fi; DATA_DIR=/tmp/mytabs-live DENO_DIR=\"$$D\" exec deno run --allow-all backend/main.ts; fi; else exec /app/extra/docker-entrypoint.sh deno task start; fi"]
+    healthcheck:
+      test: ["CMD", "deno", "eval", "const r = await fetch('http://127.0.0.1:47777/api/is-finish-setup'); if (!r.ok) Deno.exit(1);"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19568
+    protocol: http
